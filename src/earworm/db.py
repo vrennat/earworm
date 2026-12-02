@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -342,13 +343,14 @@ def upsert_episode(
     publish_pending: bool = False,
 ) -> str:
     """Insert or update the episode keyed on its identity (slug), and return its
-    stable guid. A brand-new episode takes its content hash as the guid; a
+    stable guid. A new episode uses its content hash when available; a
     re-render of an existing slug REUSES that guid (and keeps the original
     created_at, so the feed pub_date is stable) while refreshing the body hash.
     published_at is cleared so the freshly rendered audio is (re)published. `feed`
     is the RSS feed the episode belongs to (defaults to the main feed).
     """
     with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT guid, created_at FROM episodes WHERE slug=?", (slug,)
         ).fetchone()
@@ -361,13 +363,17 @@ def upsert_episode(
                 (title, guid, content_hash, audio_path, report_path, duration_sec, description, feed, publish_pending, slug),
             )
             return guid
+        guid = content_hash
+        if conn.execute("SELECT 1 FROM episodes WHERE guid=?", (guid,)).fetchone():
+            # A prior episode can keep this GUID after a body revision.
+            guid = uuid.uuid4().hex
         conn.execute(
             """INSERT INTO episodes
                (slug, title, guid, content_hash, audio_path, report_path, duration_sec, created_at, description, feed, publish_pending)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (slug, title, content_hash, content_hash, audio_path, report_path, duration_sec, now_iso(), description, feed, publish_pending),
+            (slug, title, guid, content_hash, audio_path, report_path, duration_sec, now_iso(), description, feed, publish_pending),
         )
-        return content_hash
+        return guid
 
 
 def clear_publish_intent(slug: str) -> None:
@@ -388,9 +394,10 @@ def set_episode_feed(slug: str, feed: str) -> bool:
 
 def get_episode(guid: str) -> Optional[sqlite3.Row]:
     with connect() as conn:
-        return conn.execute(
-            "SELECT * FROM episodes WHERE guid=?", (guid,)
-        ).fetchone()
+        rows = conn.execute("SELECT * FROM episodes WHERE guid=? LIMIT 2", (guid,)).fetchall()
+        if len(rows) > 1:
+            raise ValueError(f"Multiple episodes already share GUID {guid}; resolve their identities before publishing.")
+        return rows[0] if rows else None
 
 
 def list_unpublished(*, pending_only: bool = False) -> list[sqlite3.Row]:

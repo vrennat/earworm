@@ -139,6 +139,21 @@ def test_renderer_publishes_and_archives_final_coverage() -> None:
             assert not db.list_unpublished(pending_only=True)
             assert any(FINAL_SUMMARY in entry for entry in db.recent_coverage())
             assert not any(REPORT_SUMMARY in entry for entry in db.recent_coverage())
+            # Canonical batch entry forces synthesis from the archived script.
+            # The existing GUID survives the update at the familiar local path.
+            archived = p.done_scripts / script.name
+            synthesize.return_value = (b"new narration", [], {})
+            result = render.render_script_file(archived, engine=engine, force=True, log=lambda _: None)
+            assert result["status"] == "rendered" and archived.exists()
+            assert (p.episodes / "revised-episode.mp3").read_bytes() == b"new narration"
+            assert publish.call_args.kwargs["guid"] == episode["guid"]
+
+            # Restart between ledger update and archival must also archive the
+            # updated report, without loading a speech engine.
+            script.write_bytes(archived.read_bytes())
+            (p.done_reports / "revised-episode.report.md").write_text("previous report")
+            with patch.object(render, "get_engine", side_effect=AssertionError("unexpected TTS")):
+                assert render.render_script_file(script)["status"] == "skipped_duplicate"
         assert (p.done_scripts / script.name).exists()
         assert (p.done_reports / "revised-episode.report.md").read_text() == report.read_text()
 

@@ -14,6 +14,7 @@ from functools import lru_cache
 import fcntl
 import hashlib
 import json
+import os
 import shutil
 import time
 import tempfile
@@ -138,6 +139,32 @@ def _publication_lock():
         yield
 
 
+def _archive_render(script: Path, report_path: Optional[str], audio: Path) -> None:
+    """Finish local publication before removing the watcher's recovery input."""
+    p = paths()
+    if audio.parent != p.episodes:
+        # The ledger selects an immutable replacement. Keep documented local
+        # filenames in sync without overwriting the previously selected bytes.
+        with tempfile.TemporaryDirectory(dir=p.episodes) as tmp:
+            for suffix in (".mp3", ".vtt", ".render.json"):
+                source = audio.with_suffix(suffix)
+                dest = p.episodes / source.name
+                if source.is_file():
+                    link = Path(tmp) / dest.name
+                    link.symlink_to(os.path.relpath(source, p.episodes))
+                    link.replace(dest)
+                else:
+                    dest.unlink(missing_ok=True)
+
+    if report_path and Path(report_path).is_file():
+        dest = p.done_reports / f"{script.stem}.report.md"
+        if Path(report_path).resolve() != dest.resolve():
+            shutil.copy2(report_path, dest)
+    dest = p.done_scripts / script.name
+    if script.resolve() != dest.resolve():
+        shutil.move(str(script), str(dest))
+
+
 def render_script_file(
     script_path: Path,
     engine: Optional[TTSEngine] = None,
@@ -145,6 +172,7 @@ def render_script_file(
     log=print,
     *,
     load_engine: Optional[Callable[[], TTSEngine]] = None,
+    force: bool = False,
 ) -> dict:
     p = paths()
     private_dir = None
@@ -158,7 +186,7 @@ def render_script_file(
         log(f"[render] private input staged at {claimed}")
     p.ensure_dirs()
     with _publication_lock():
-        result = _render_script_file(script_path, engine, publish, log, load_engine)
+        result = _render_script_file(script_path, engine, publish, log, load_engine, force)
     if private_dir is not None:
         private_dir.rmdir()
     return result
@@ -166,7 +194,7 @@ def render_script_file(
 
 def _render_script_file(
     script_path: Path, engine: Optional[TTSEngine], publish: bool,
-    log: Callable[[str], None], load_engine: Optional[Callable[[], TTSEngine]],
+    log: Callable[[str], None], load_engine: Optional[Callable[[], TTSEngine]], force: bool,
 ) -> dict:
     """Render one script file to a tagged mp3. Returns a result dict.
 
@@ -196,16 +224,14 @@ def _render_script_file(
     # feed row), so it never produces a duplicate.
     existing = db.get_episode_by_slug(slug)
     if (
-        existing
+        not force and existing
         and existing["content_hash"] == chash
         and existing["feed"] == feed_name
         and existing["audio_path"] and Path(existing["audio_path"]).is_file()
     ):
         if not publish and existing["publish_pending"]:
             db.clear_publish_intent(slug)
-        dest = p.done_scripts / script_path.name
-        if script_path.resolve() != dest.resolve():
-            shutil.move(str(script_path), str(dest))
+        _archive_render(script_path, existing["report_path"], Path(existing["audio_path"]))
         return {"status": "skipped_duplicate", "slug": slug, "title": title, "feed": feed_name}
 
     config = voice_config()
@@ -252,14 +278,7 @@ def _render_script_file(
         publish_pending=publish and (configured or bool(feed.feed_config().get("enabled"))),
     )
 
-    # Move processed script + copy report into done/ for archive. Skip the copy
-    # when the report already lives at the archive path (re-rendered episodes whose
-    # frontmatter report_path points into done/reports/) — copy2 would SameFileError.
-    shutil.move(str(script_path), str(p.done_scripts / script_path.name))
-    if report_path and Path(report_path).exists():
-        report_dest = p.done_reports / f"{slug}.report.md"
-        if Path(report_path).resolve() != report_dest.resolve():
-            shutil.copy2(report_path, report_dest)
+    _archive_render(script_path, report_path, audio_path)
 
     result = {
         "status": "rendered",
@@ -322,6 +341,7 @@ def _publish_unpublished(log, pending_only: bool) -> int:
         vtt = audio_path.with_suffix(".vtt")
         try:
             guid = r["guid"] or r["content_hash"]
+            db.get_episode(guid)  # Reject ambiguous legacy GUIDs before upload.
             audio_url, transcript_url = feed.publish(
                 guid=guid,
                 slug=r["slug"],

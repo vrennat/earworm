@@ -61,6 +61,18 @@ def test_rerender_same_slug_reuses_guid_and_replaces(tmp: str) -> None:
     assert rows[0]["published_at"] is None, "changed audio must be re-published"
 
 
+def test_reused_body_does_not_take_another_episodes_guid(tmp: str) -> None:
+    db = _fresh_db(tmp)
+    def record(slug, body):
+        return db.upsert_episode(slug, slug, body, "/audio", None, 1)
+    aid = record("a", "old")
+    assert record("a", "new") == aid
+    bid = record("b", "old")
+    assert bid != aid and db.get_episode(bid)["slug"] == "b"
+    db.mark_published(bid, "b.mp3")
+    assert db.get_episode(aid)["published_at"] is None
+
+
 def test_upsert_episode_stores_feed(tmp: str) -> None:
     db = _fresh_db(tmp)
     db.upsert_episode(
