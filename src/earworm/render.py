@@ -9,10 +9,13 @@ registers the episode with the Worker.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import shutil
 import time
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -126,7 +129,38 @@ def _tag(mp3_path: Path, *, title: str, date: str, notes: str, duration_sec: flo
     audio.save()
 
 
+@contextmanager
+def _publication_lock():
+    # The manual publisher and watcher use the same audio path for a slug.
+    # Keep a re-render from changing an MP3 while either is publishing it.
+    with (paths().episodes / ".publication.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def render_script_file(
+    script_path: Path,
+    engine: Optional[TTSEngine] = None,
+    publish: bool = True,
+    log=print,
+) -> dict:
+    p = paths()
+    p.ensure_dirs()
+    with _publication_lock():
+        if not publish and script_path.parent.resolve() == p.inbox_scripts.resolve():
+            # Persist --no-publish before any fallible rendering. The watcher
+            # never scans this child directory, including after a process crash.
+            private_dir = Path(tempfile.mkdtemp(prefix=".private-", dir=p.inbox_scripts))
+            claimed = private_dir / script_path.name
+            script_path.rename(claimed)
+            log(f"[render] private input staged at {claimed}")
+            result = _render_script_file(claimed, engine, False, log)
+            private_dir.rmdir()
+            return result
+        return _render_script_file(script_path, engine, publish, log)
+
+
+def _render_script_file(
     script_path: Path,
     engine: Optional[TTSEngine] = None,
     publish: bool = True,
@@ -165,6 +199,8 @@ def render_script_file(
         and existing["feed"] == feed_name
         and audio_path.exists()
     ):
+        if not publish and existing["publish_pending"]:
+            db.clear_publish_intent(slug)
         dest = p.done_scripts / script_path.name
         if script_path.resolve() != dest.resolve():
             shutil.move(str(script_path), str(dest))
@@ -175,12 +211,18 @@ def render_script_file(
         engine = get_engine(config)
 
     mp3_bytes, segments, provenance = _synthesize(body, engine, config, title)
+    # A crash while replacing files must not leave the old release intent
+    # pointing at new or partially written audio, especially for a private render.
+    if existing and existing["publish_pending"]:
+        db.clear_publish_intent(slug)
     audio_path.write_bytes(mp3_bytes)
 
     transcript_path: Optional[Path] = None
     if segments:
         transcript_path = p.episodes / f"{slug}.vtt"
         transcript_path.write_text(transcript.build_vtt(segments, canonical=provenance["canonical_captions"]))
+    else:
+        audio_path.with_suffix(".vtt").unlink(missing_ok=True)
     audio_path.with_suffix(".render.json").write_text(json.dumps(provenance, indent=2) + "\n")
 
     from mutagen.mp3 import MP3
@@ -192,6 +234,7 @@ def render_script_file(
     notes = shownotes.format_notes(summary, sources)
     _tag(audio_path, title=title, date=date, notes=notes, duration_sec=duration_sec)
 
+    configured, reason = feed.is_configured() if publish else (False, "private render")
     guid = db.upsert_episode(
         slug=slug,
         title=title,
@@ -201,6 +244,7 @@ def render_script_file(
         duration_sec=duration_sec,
         description=notes,
         feed=feed_name,
+        publish_pending=publish and (configured or bool(feed.feed_config().get("enabled"))),
     )
 
     # Move processed script + copy report into done/ for archive. Skip the copy
@@ -223,8 +267,7 @@ def render_script_file(
     }
 
     if publish:
-        ok, reason = feed.is_configured()
-        if not ok:
+        if not configured:
             log(f"[publish] skipped: {reason}")
         else:
             try:
@@ -240,7 +283,7 @@ def render_script_file(
                     pub_date=ep["created_at"] if ep else None,
                     feed=feed_name,
                 )
-                db.mark_published(guid, audio_url, transcript_url)
+                db.mark_published(guid, audio_url, transcript_url, expected=(chash, feed_name))
                 result["audio_url"] = audio_url
                 if transcript_url:
                     result["transcript_url"] = transcript_url
@@ -251,13 +294,20 @@ def render_script_file(
     return result
 
 
-def publish_unpublished(log=print) -> int:
+def publish_unpublished(log=print, *, pending_only: bool = False) -> int:
     """Backfill: upload + register every episode lacking a published_at. Returns count."""
     db.init()
+    with _publication_lock():
+        return _publish_unpublished(log, pending_only)
+
+
+def _publish_unpublished(log, pending_only: bool) -> int:
+    rows = db.list_unpublished(pending_only=pending_only)
+    if not rows:
+        return 0
     ok, reason = feed.is_configured()
     if not ok:
         raise RuntimeError(f"feed not configured: {reason}")
-    rows = db.list_unpublished()
     published = 0
     for r in rows:
         audio_path = Path(r["audio_path"]) if r["audio_path"] else None
@@ -278,7 +328,7 @@ def publish_unpublished(log=print) -> int:
                 pub_date=r["created_at"],
                 feed=r["feed"] or feed.DEFAULT_FEED,
             )
-            db.mark_published(guid, audio_url, transcript_url)
+            db.mark_published(guid, audio_url, transcript_url, expected=(r["content_hash"], r["feed"]))
             published += 1
             log(f"[publish] {r['slug']} -> {audio_url}")
         except Exception as exc:  # noqa: BLE001
@@ -316,11 +366,20 @@ def watch(poll_seconds: float = 2.0, log=print) -> None:
     """Poll inbox/scripts for *.md and render each. Loads the engine once (warm)."""
     p = paths()
     p.ensure_dirs()
-    engine = get_engine(voice_config())
-    log(f"[watch] engine={engine.name}  watching {p.inbox_scripts}")
+    engine = None
+    log(f"[watch] watching {p.inbox_scripts}")
+    db.init()
+    next_publish_check = 0.0
     failures: dict[str, _Failure] = {}
     while True:
         now = time.monotonic()
+        if now >= next_publish_check:
+            if db.list_unpublished(pending_only=True):
+                try:
+                    publish_unpublished(log=log, pending_only=True)
+                except (OSError, RuntimeError) as exc:
+                    log(f"[publish] Retry deferred: {exc}")
+            next_publish_check = time.monotonic() + 15 * 60
         for script in sorted(p.inbox_scripts.glob("*.md")):
             key = script.name
             try:
@@ -331,6 +390,8 @@ def watch(poll_seconds: float = 2.0, log=print) -> None:
             if not _is_due(prev, mtime, now):
                 continue  # unchanged since it failed and still inside its backoff window
             try:
+                if engine is None:
+                    engine = get_engine(voice_config())
                 result = render_script_file(script, engine, log=log)
                 log(f"[watch] {result['status']}: {result.get('title')} "
                     f"({result.get('duration_sec', '?')}s)")

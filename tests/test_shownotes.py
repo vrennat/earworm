@@ -106,6 +106,23 @@ def test_renderer_publishes_and_archives_final_coverage() -> None:
             assert publish.call_args.kwargs["description"] == expected_notes
             episode = db.get_episode_by_slug("revised-episode")
             assert episode["description"] == expected_notes
+            # A transient registration failure leaves the original recording and
+            # date ready for a watcher restart. Private audio stays off the feed.
+            failing = p.inbox_scripts / "retry.md"
+            failing.write_text((p.done_scripts / script.name).read_text() + " Distinct ending.")
+            publish.side_effect = RuntimeError("register returned 404")
+            render.render_script_file(failing, engine=engine, log=lambda _: None)
+            retry = db.get_episode_by_slug("retry")
+            assert retry["published_at"] is None and retry["publish_pending"] == 1
+            private = p.inbox_scripts / "private.md"
+            private.write_text((p.done_scripts / script.name).read_text() + " Private notes.")
+            render.render_script_file(private, engine=engine, publish=False, log=lambda _: None)
+            publish.side_effect = None
+            assert render.publish_unpublished(pending_only=True, log=lambda _: None) == 1
+            assert publish.call_args.kwargs["guid"] == retry["guid"]
+            assert publish.call_args.kwargs["pub_date"] == retry["created_at"]
+            assert db.get_episode_by_slug("private")["published_at"] is None
+            assert not db.list_unpublished(pending_only=True)
             assert any(FINAL_SUMMARY in entry for entry in db.recent_coverage())
             assert not any(REPORT_SUMMARY in entry for entry in db.recent_coverage())
         assert (p.done_scripts / script.name).exists()

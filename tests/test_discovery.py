@@ -134,6 +134,17 @@ def test_discovery_receives_schedule_while_dedup_receives_full_archive():
     config.paths.cache_clear()
 
 
+def test_noon_resumes_a_pending_lesson_without_another_discovery_call():
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"EARWORM_HOME": tmp}):
+        config.paths.cache_clear()
+        db.init()
+        db.add_topic("General news")
+        lesson = db.add_topic("Worked example: tracing a parity bit")
+        with patch.object(autogen, "generate", side_effect=AssertionError("unexpected discovery")):
+            assert autogen.next_lesson_id() == lesson
+    config.paths.cache_clear()
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for test in tests:
