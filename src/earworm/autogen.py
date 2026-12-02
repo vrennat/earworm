@@ -176,7 +176,7 @@ def generate(count: int = 3, model: str | None = None, *, use_sources: bool = Tr
     return added
 
 
-def next_lesson_id() -> int:
+def next_lesson_id(model: str | None = None) -> int:
     """Resume a queued lesson or discover one through the usual editorial gates."""
     db.init()
     with db.connect() as conn:
@@ -186,7 +186,7 @@ def next_lesson_id() -> int:
         ).fetchone()
     if row:
         return int(row["id"])
-    added = generate(count=1, lesson=True)
+    added = generate(count=1, model=model, lesson=True)
     if not added:
         raise llm.LLMError("No new worked example passed topic screening.")
     row = db.find_duplicate_topic(added[0])

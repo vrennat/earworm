@@ -114,6 +114,20 @@ def test_renderer_publishes_and_archives_final_coverage() -> None:
             render.render_script_file(failing, engine=engine, log=lambda _: None)
             retry = db.get_episode_by_slug("retry")
             assert retry["published_at"] is None and retry["publish_pending"] == 1
+            # A replacement that fails before the ledger commit cannot alter
+            # the recording selected by the outstanding public retry.
+            failing.write_text("Private replacement")
+            synthesize.return_value = (b"private replacement", [], {})
+            with patch.object(render, "_tag", side_effect=OSError("interrupted tag")):
+                try:
+                    render.render_script_file(failing, engine=engine, publish=False, log=lambda _: None)
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("expected the replacement to be interrupted")
+            assert not failing.exists()
+            assert Path(retry["audio_path"]).read_bytes() == b"fake audio"
+            assert db.get_episode_by_slug("retry")["content_hash"] == retry["content_hash"]
             private = p.inbox_scripts / "private.md"
             private.write_text((p.done_scripts / script.name).read_text() + " Private notes.")
             render.render_script_file(private, engine=engine, publish=False, log=lambda _: None)

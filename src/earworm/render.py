@@ -10,6 +10,7 @@ registers the episode with the Worker.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import lru_cache
 import fcntl
 import hashlib
 import json
@@ -17,7 +18,7 @@ import shutil
 import time
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from . import db, feed, shownotes, transcript
 from .config import paths, show_config, voice_config
@@ -131,8 +132,7 @@ def _tag(mp3_path: Path, *, title: str, date: str, notes: str, duration_sec: flo
 
 @contextmanager
 def _publication_lock():
-    # The manual publisher and watcher use the same audio path for a slug.
-    # Keep a re-render from changing an MP3 while either is publishing it.
+    # Serialize render and publication so retries cannot race a replacement.
     with (paths().episodes / ".publication.lock").open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
@@ -143,28 +143,30 @@ def render_script_file(
     engine: Optional[TTSEngine] = None,
     publish: bool = True,
     log=print,
+    *,
+    load_engine: Optional[Callable[[], TTSEngine]] = None,
 ) -> dict:
     p = paths()
+    private_dir = None
+    if not publish and script_path.parent.resolve() == p.inbox_scripts.resolve():
+        # Claim before waiting for a busy renderer. A crash while waiting must
+        # leave this script outside the watcher's public glob.
+        private_dir = Path(tempfile.mkdtemp(prefix=".private-", dir=p.inbox_scripts))
+        claimed = private_dir / script_path.name
+        script_path.rename(claimed)
+        script_path = claimed
+        log(f"[render] private input staged at {claimed}")
     p.ensure_dirs()
     with _publication_lock():
-        if not publish and script_path.parent.resolve() == p.inbox_scripts.resolve():
-            # Persist --no-publish before any fallible rendering. The watcher
-            # never scans this child directory, including after a process crash.
-            private_dir = Path(tempfile.mkdtemp(prefix=".private-", dir=p.inbox_scripts))
-            claimed = private_dir / script_path.name
-            script_path.rename(claimed)
-            log(f"[render] private input staged at {claimed}")
-            result = _render_script_file(claimed, engine, False, log)
-            private_dir.rmdir()
-            return result
-        return _render_script_file(script_path, engine, publish, log)
+        result = _render_script_file(script_path, engine, publish, log, load_engine)
+    if private_dir is not None:
+        private_dir.rmdir()
+    return result
 
 
 def _render_script_file(
-    script_path: Path,
-    engine: Optional[TTSEngine] = None,
-    publish: bool = True,
-    log=print,
+    script_path: Path, engine: Optional[TTSEngine], publish: bool,
+    log: Callable[[str], None], load_engine: Optional[Callable[[], TTSEngine]],
 ) -> dict:
     """Render one script file to a tagged mp3. Returns a result dict.
 
@@ -197,7 +199,7 @@ def _render_script_file(
         existing
         and existing["content_hash"] == chash
         and existing["feed"] == feed_name
-        and audio_path.exists()
+        and existing["audio_path"] and Path(existing["audio_path"]).is_file()
     ):
         if not publish and existing["publish_pending"]:
             db.clear_publish_intent(slug)
@@ -208,18 +210,21 @@ def _render_script_file(
 
     config = voice_config()
     if engine is None:
-        engine = get_engine(config)
+        engine = load_engine() if load_engine else get_engine(config)
 
     mp3_bytes, segments, provenance = _synthesize(body, engine, config, title)
-    # A crash while replacing files must not leave the old release intent
-    # pointing at new or partially written audio, especially for a private render.
-    if existing and existing["publish_pending"]:
-        db.clear_publish_intent(slug)
+    if existing:
+        # The ledger keeps naming the previous complete bundle until upsert
+        # commits. Neither a failed tag nor a killed private replacement can
+        # change the bytes a retry reads.
+        versions = p.episodes / ".versions"
+        versions.mkdir(exist_ok=True)
+        audio_path = Path(tempfile.mkdtemp(dir=versions)) / f"{slug}.mp3"
     audio_path.write_bytes(mp3_bytes)
 
     transcript_path: Optional[Path] = None
     if segments:
-        transcript_path = p.episodes / f"{slug}.vtt"
+        transcript_path = audio_path.with_suffix(".vtt")
         transcript_path.write_text(transcript.build_vtt(segments, canonical=provenance["canonical_captions"]))
     else:
         audio_path.with_suffix(".vtt").unlink(missing_ok=True)
@@ -366,7 +371,11 @@ def watch(poll_seconds: float = 2.0, log=print) -> None:
     """Poll inbox/scripts for *.md and render each. Loads the engine once (warm)."""
     p = paths()
     p.ensure_dirs()
-    engine = None
+
+    @lru_cache(maxsize=1)
+    def load_engine() -> TTSEngine:
+        return get_engine(voice_config())
+
     log(f"[watch] watching {p.inbox_scripts}")
     db.init()
     next_publish_check = 0.0
@@ -390,9 +399,7 @@ def watch(poll_seconds: float = 2.0, log=print) -> None:
             if not _is_due(prev, mtime, now):
                 continue  # unchanged since it failed and still inside its backoff window
             try:
-                if engine is None:
-                    engine = get_engine(voice_config())
-                result = render_script_file(script, engine, log=log)
+                result = render_script_file(script, log=log, load_engine=load_engine)
                 log(f"[watch] {result['status']}: {result.get('title')} "
                     f"({result.get('duration_sec', '?')}s)")
                 failures.pop(key, None)
