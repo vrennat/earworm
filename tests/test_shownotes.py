@@ -148,6 +148,26 @@ def test_renderer_publishes_and_archives_final_coverage() -> None:
             assert (p.episodes / "revised-episode.mp3").read_bytes() == b"new narration"
             assert publish.call_args.kwargs["guid"] == episode["guid"]
 
+            # If the batch stops between canonical MP3 and VTT updates, its
+            # archived input is also available to the ordinary restart path.
+            synthesize.return_value = (b"batch audio", [("batch caption", 0, 1)], {"canonical_captions": True})
+            replace = Path.replace
+            def interrupt_vtt(source, dest):
+                if dest == p.episodes / "revised-episode.vtt":
+                    raise InterruptedError("interrupted before VTT replacement")
+                return replace(source, dest)
+            with patch.object(Path, "replace", interrupt_vtt):
+                try:
+                    render.render_script_file(archived, engine=engine, force=True)
+                except InterruptedError:
+                    pass
+                else:
+                    raise AssertionError("batch interruption did not occur")
+            assert script.exists()
+            with patch.object(render, "get_engine", side_effect=AssertionError("unexpected TTS")):
+                assert render.render_script_file(script)["status"] == "skipped_duplicate"
+            assert (p.episodes / "revised-episode.mp3").read_bytes() == b"batch audio"
+            assert "batch caption" in (p.episodes / "revised-episode.vtt").read_text()
             # Restart between ledger update and archival must also archive the
             # updated report, without loading a speech engine.
             script.write_bytes(archived.read_bytes())

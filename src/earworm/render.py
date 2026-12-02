@@ -186,6 +186,15 @@ def render_script_file(
         log(f"[render] private input staged at {claimed}")
     p.ensure_dirs()
     with _publication_lock():
+        if force and publish and script_path.parent.resolve() == p.done_scripts.resolve():
+            # The batch starts from the archive. Leave a complete watcher input
+            # until local media, report and script archival have all finished.
+            inbox_script = p.inbox_scripts / script_path.name
+            with tempfile.TemporaryDirectory(dir=p.inbox_scripts) as tmp:
+                staged = Path(tmp) / script_path.name
+                shutil.copy2(script_path, staged)
+                os.link(staged, inbox_script)  # Never replace another queued revision.
+            script_path = inbox_script
         result = _render_script_file(script_path, engine, publish, log, load_engine, force)
     if private_dir is not None:
         private_dir.rmdir()
