@@ -94,7 +94,7 @@ def _parse_proposals(text: str, count: int | None = None) -> list[tuple[str, int
     return out[:count] if count else out
 
 
-def generate(count: int = 3, model: str | None = None, *, use_sources: bool = True) -> list[str]:
+def generate(count: int = 3, model: str | None = None, *, use_sources: bool = True, lesson: bool = False) -> list[str]:
     """Propose, screen, and queue fresh auto topics for a quota of `count`.
 
     Asks the model for `count + _CANDIDATE_MARGIN` candidates so the lossy dedup
@@ -107,6 +107,11 @@ def generate(count: int = 3, model: str | None = None, *, use_sources: bool = Tr
     db.init()
     p = paths()
     interests = p.interests.read_text() if p.interests.exists() else ""
+    if lesson:
+        interests += ("\nFor this teaching slot, propose worked examples in mathematics, AI, science "
+                      "or computing. Start with a puzzle, walk through a small reproducible "
+                      "calculation or experiment aloud, then show where the idea stops working. "
+                      "Rotate subjects against recent coverage; favor evergreen primary sources.")
     coverage = db.recent_coverage()
     pool = count + _CANDIDATE_MARGIN
 
@@ -162,7 +167,29 @@ def generate(count: int = 3, model: str | None = None, *, use_sources: bool = Tr
         print(f"[autogen] skipped (semantic dup of {d.matches!r}): {d.candidate}", file=sys.stderr)
 
     added: list[str] = []
-    for topic in kept:
-        db.add_topic(topic, source="auto", priority=priority_of[topic])
-        added.append(topic)
+    for topic in (kept[:count] if lesson else kept):
+        queued = f"Worked example: {topic}" if lesson else topic
+        if lesson and db.find_duplicate_topic(queued) is not None:
+            continue
+        db.add_topic(queued, source="auto", priority=priority_of[topic])
+        added.append(queued)
     return added
+
+
+def next_lesson_id(model: str | None = None) -> int:
+    """Resume a queued lesson or discover one through the usual editorial gates."""
+    db.init()
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT id FROM topics WHERE status='pending' AND topic LIKE ? "
+            "ORDER BY priority DESC, id LIMIT 1", ("Worked example: %",)
+        ).fetchone()
+    if row:
+        return int(row["id"])
+    added = generate(count=1, model=model, lesson=True)
+    if not added:
+        raise llm.LLMError("No new worked example passed topic screening.")
+    row = db.find_duplicate_topic(added[0])
+    if row is None or row["status"] != "pending":
+        raise llm.LLMError("The selected lesson is no longer pending.")
+    return int(row["id"])

@@ -106,8 +106,74 @@ def test_renderer_publishes_and_archives_final_coverage() -> None:
             assert publish.call_args.kwargs["description"] == expected_notes
             episode = db.get_episode_by_slug("revised-episode")
             assert episode["description"] == expected_notes
+            # A transient registration failure leaves the original recording and
+            # date ready for a watcher restart. Private audio stays off the feed.
+            failing = p.inbox_scripts / "retry.md"
+            failing.write_text((p.done_scripts / script.name).read_text() + " Distinct ending.")
+            publish.side_effect = RuntimeError("register returned 404")
+            render.render_script_file(failing, engine=engine, log=lambda _: None)
+            retry = db.get_episode_by_slug("retry")
+            assert retry["published_at"] is None and retry["publish_pending"] == 1
+            # A replacement that fails before the ledger commit cannot alter
+            # the recording selected by the outstanding public retry.
+            failing.write_text("Private replacement")
+            synthesize.return_value = (b"private replacement", [], {})
+            with patch.object(render, "_tag", side_effect=OSError("interrupted tag")):
+                try:
+                    render.render_script_file(failing, engine=engine, publish=False, log=lambda _: None)
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("expected the replacement to be interrupted")
+            assert not failing.exists()
+            assert Path(retry["audio_path"]).read_bytes() == b"fake audio"
+            assert db.get_episode_by_slug("retry")["content_hash"] == retry["content_hash"]
+            private = p.inbox_scripts / "private.md"
+            private.write_text((p.done_scripts / script.name).read_text() + " Private notes.")
+            render.render_script_file(private, engine=engine, publish=False, log=lambda _: None)
+            publish.side_effect = None
+            assert render.publish_unpublished(pending_only=True, log=lambda _: None) == 1
+            assert publish.call_args.kwargs["guid"] == retry["guid"]
+            assert publish.call_args.kwargs["pub_date"] == retry["created_at"]
+            assert db.get_episode_by_slug("private")["published_at"] is None
+            assert not db.list_unpublished(pending_only=True)
             assert any(FINAL_SUMMARY in entry for entry in db.recent_coverage())
             assert not any(REPORT_SUMMARY in entry for entry in db.recent_coverage())
+            # Canonical batch entry forces synthesis from the archived script.
+            # The existing GUID survives the update at the familiar local path.
+            archived = p.done_scripts / script.name
+            synthesize.return_value = (b"new narration", [], {})
+            result = render.render_script_file(archived, engine=engine, force=True, log=lambda _: None)
+            assert result["status"] == "rendered" and archived.exists()
+            assert (p.episodes / "revised-episode.mp3").read_bytes() == b"new narration"
+            assert publish.call_args.kwargs["guid"] == episode["guid"]
+
+            # If the batch stops between canonical MP3 and VTT updates, its
+            # archived input is also available to the ordinary restart path.
+            synthesize.return_value = (b"batch audio", [("batch caption", 0, 1)], {"canonical_captions": True})
+            replace = Path.replace
+            def interrupt_vtt(source, dest):
+                if dest == p.episodes / "revised-episode.vtt":
+                    raise InterruptedError("interrupted before VTT replacement")
+                return replace(source, dest)
+            with patch.object(Path, "replace", interrupt_vtt):
+                try:
+                    render.render_script_file(archived, engine=engine, force=True)
+                except InterruptedError:
+                    pass
+                else:
+                    raise AssertionError("batch interruption did not occur")
+            assert script.exists()
+            with patch.object(render, "get_engine", side_effect=AssertionError("unexpected TTS")):
+                assert render.render_script_file(script)["status"] == "skipped_duplicate"
+            assert (p.episodes / "revised-episode.mp3").read_bytes() == b"batch audio"
+            assert "batch caption" in (p.episodes / "revised-episode.vtt").read_text()
+            # Restart between ledger update and archival must also archive the
+            # updated report, without loading a speech engine.
+            script.write_bytes(archived.read_bytes())
+            (p.done_reports / "revised-episode.report.md").write_text("previous report")
+            with patch.object(render, "get_engine", side_effect=AssertionError("unexpected TTS")):
+                assert render.render_script_file(script)["status"] == "skipped_duplicate"
         assert (p.done_scripts / script.name).exists()
         assert (p.done_reports / "revised-episode.report.md").read_text() == report.read_text()
 

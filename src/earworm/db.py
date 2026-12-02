@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     audio_url      TEXT,
     published_at   TEXT,
     transcript_url TEXT,
+    publish_pending INTEGER NOT NULL DEFAULT 0,
     feed           TEXT NOT NULL DEFAULT 'default'  -- which RSS feed this episode belongs to
 );
 """
@@ -57,6 +59,7 @@ _TOPIC_MIGRATIONS = {
 
 # Columns added after the initial Phase 1 schema; applied to existing dbs.
 _EPISODE_MIGRATIONS = {
+    "publish_pending": "ALTER TABLE episodes ADD COLUMN publish_pending INTEGER NOT NULL DEFAULT 0",
     "description": "ALTER TABLE episodes ADD COLUMN description TEXT",
     "audio_url": "ALTER TABLE episodes ADD COLUMN audio_url TEXT",
     "published_at": "ALTER TABLE episodes ADD COLUMN published_at TEXT",
@@ -95,6 +98,7 @@ def init() -> None:
     paths().ensure_dirs()
     with connect() as conn:
         conn.executescript(SCHEMA)
+        conn.execute("BEGIN IMMEDIATE")
         topic_cols = {r["name"] for r in conn.execute("PRAGMA table_info(topics)")}
         for col, ddl in _TOPIC_MIGRATIONS.items():
             if col not in topic_cols:
@@ -336,15 +340,17 @@ def upsert_episode(
     duration_sec: float,
     description: str = "",
     feed: str = "default",
+    publish_pending: bool = False,
 ) -> str:
     """Insert or update the episode keyed on its identity (slug), and return its
-    stable guid. A brand-new episode takes its content hash as the guid; a
+    stable guid. A new episode uses its content hash when available; a
     re-render of an existing slug REUSES that guid (and keeps the original
     created_at, so the feed pub_date is stable) while refreshing the body hash.
     published_at is cleared so the freshly rendered audio is (re)published. `feed`
     is the RSS feed the episode belongs to (defaults to the main feed).
     """
     with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT guid, created_at FROM episodes WHERE slug=?", (slug,)
         ).fetchone()
@@ -352,18 +358,27 @@ def upsert_episode(
             guid = row["guid"] or content_hash
             conn.execute(
                 """UPDATE episodes SET title=?, guid=?, content_hash=?, audio_path=?,
-                       report_path=?, duration_sec=?, description=?, feed=?, published_at=NULL
+                       report_path=?, duration_sec=?, description=?, feed=?, publish_pending=?, published_at=NULL
                    WHERE slug=?""",
-                (title, guid, content_hash, audio_path, report_path, duration_sec, description, feed, slug),
+                (title, guid, content_hash, audio_path, report_path, duration_sec, description, feed, publish_pending, slug),
             )
             return guid
+        guid = content_hash
+        if conn.execute("SELECT 1 FROM episodes WHERE guid=?", (guid,)).fetchone():
+            # A prior episode can keep this GUID after a body revision.
+            guid = uuid.uuid4().hex
         conn.execute(
             """INSERT INTO episodes
-               (slug, title, guid, content_hash, audio_path, report_path, duration_sec, created_at, description, feed)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (slug, title, content_hash, content_hash, audio_path, report_path, duration_sec, now_iso(), description, feed),
+               (slug, title, guid, content_hash, audio_path, report_path, duration_sec, created_at, description, feed, publish_pending)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (slug, title, guid, content_hash, audio_path, report_path, duration_sec, now_iso(), description, feed, publish_pending),
         )
-        return content_hash
+        return guid
+
+
+def clear_publish_intent(slug: str) -> None:
+    with connect() as conn:
+        conn.execute("UPDATE episodes SET publish_pending=0 WHERE slug=?", (slug,))
 
 
 def set_episode_feed(slug: str, feed: str) -> bool:
@@ -379,23 +394,28 @@ def set_episode_feed(slug: str, feed: str) -> bool:
 
 def get_episode(guid: str) -> Optional[sqlite3.Row]:
     with connect() as conn:
-        return conn.execute(
-            "SELECT * FROM episodes WHERE guid=?", (guid,)
-        ).fetchone()
+        rows = conn.execute("SELECT * FROM episodes WHERE guid=? LIMIT 2", (guid,)).fetchall()
+        if len(rows) > 1:
+            raise ValueError(f"Multiple episodes already share GUID {guid}; resolve their identities before publishing.")
+        return rows[0] if rows else None
 
 
-def list_unpublished() -> list[sqlite3.Row]:
+def list_unpublished(*, pending_only: bool = False) -> list[sqlite3.Row]:
     with connect() as conn:
         return list(
             conn.execute(
-                "SELECT * FROM episodes WHERE published_at IS NULL ORDER BY id ASC"
+                "SELECT * FROM episodes WHERE published_at IS NULL AND (? = 0 OR publish_pending = 1) ORDER BY id ASC",
+                (pending_only,),
             )
         )
 
 
-def mark_published(guid: str, audio_url: str, transcript_url: Optional[str] = None) -> None:
+def mark_published(guid: str, audio_url: str, transcript_url: Optional[str] = None,
+                   *, expected: Optional[tuple[str, str]] = None) -> None:
     with connect() as conn:
-        conn.execute(
-            "UPDATE episodes SET published_at=?, audio_url=?, transcript_url=? WHERE guid=?",
-            (now_iso(), audio_url, transcript_url, guid),
-        )
+        sql = "UPDATE episodes SET published_at=?, audio_url=?, transcript_url=?, publish_pending=0 WHERE guid=?"
+        if expected is not None:
+            sql += " AND content_hash=? AND feed=?"
+        changed = conn.execute(sql, (now_iso(), audio_url, transcript_url, guid, *(expected or ())))
+        if expected is not None and changed.rowcount != 1:
+            raise RuntimeError("Episode changed during publication; its latest version still needs registration.")

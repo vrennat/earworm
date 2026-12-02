@@ -126,7 +126,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 1 if failed else 0
 
     try:
-        result = runner.run_one(topic_id=args.id, model=args.model, stage_for_render=not args.no_stage)
+        topic_id = args.id
+        if args.lesson:
+            from .autogen import next_lesson_id
+            topic_id = next_lesson_id(model=args.model)
+        result = runner.run_one(topic_id=topic_id, model=args.model, stage_for_render=not args.no_stage)
     except Exception as exc:  # noqa: BLE001
         print(f"run failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
@@ -278,8 +282,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.set_defaults(func=_cmd_list)
 
     p_run = sub.add_parser("run", help="drain pending topic(s)")
-    p_run.add_argument("--id", type=int, default=None, help="run a specific topic id")
-    p_run.add_argument("--all", action="store_true", help="drain every pending topic")
+    selection = p_run.add_mutually_exclusive_group()
+    selection.add_argument("--lesson", action="store_true", help="research a worked maths, science, AI or computing example")
+    selection.add_argument("--id", type=int, default=None, help="run a specific topic id")
+    selection.add_argument("--all", action="store_true", help="drain every pending topic")
     p_run.add_argument("--model", default=None, help="override the model ID on the configured provider")
     p_run.add_argument("--no-stage", action="store_true", help="keep the completed script in its run directory, outside the watched inbox")
     p_run.set_defaults(func=_cmd_run)

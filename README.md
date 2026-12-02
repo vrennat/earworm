@@ -67,6 +67,7 @@ earworm reset-stale          requeue topics stuck 'running' after a crash
 earworm watch                render new scripts -> mp3 (+ publish), long-running
 earworm render <file.md>     one-shot render of a single script (testing)
 earworm download-models      pre-fetch the Kokoro model + voices (warm the cache)
+earworm run --lesson         research one worked maths, AI, science, or computing example
 earworm publish              retry upload + register for any unpublished episodes
 ```
 
@@ -314,6 +315,8 @@ already-published episode by editing its `feed:` front-matter (or the local ledg
 running `earworm publish` — no re-render needed; the episode moves to its new feed in place.
 
 ## Scheduling (macOS)
+
+The watcher retries a failed publication every 15 minutes using the finished audio and original episode date. Only newly queued public renders enter this retry queue. Older unpublished rows and private renders require an explicit publication decision.
 
 For hands-off operation, `launchd/` ships two agents — a `watch` daemon that renders and
 publishes continuously, and a daily producer that tops up the queue and drains one topic
