@@ -371,20 +371,20 @@ def screen_editorial_commission(ctx: RunContext, cfg: PipelineConfig, cli_model:
             raise ValueError("Review's ## Editorial commission section is empty.")
         # Include actual delivered substance rather than the original queued
         # topic, which may differ materially after research and editing.
-        coverage = recent.build_recent_context(ctx.done_scripts)[:18000]
-        receipt["coverage_sha256"] = hashlib.sha256(coverage.encode()).hexdigest()
+        coverage = recent.recent_episode_excerpts(ctx.done_scripts)
+        receipt["coverage_sha256"] = hashlib.sha256(json.dumps(coverage, ensure_ascii=False).encode()).hexdigest()
         if not coverage:
             receipt.update(result="skipped", reason="No recent generated scripts to compare.")
             return
         timeout = cfg.for_stage("dedup").timeout
 
-        prompt = dedup.render_prompt(ctx.prompts / "dedup.md", [candidate], [coverage])
+        prompt = dedup.render_prompt(ctx.prompts / "dedup.md", [candidate], coverage)
         response = llm.run_text(
             prompt, cwd=ctx.root, timeout=180 if timeout is None else timeout,
             stage="dedup", ledger_path=ctx.ledger_path,
         )
         receipt["judge_response"] = response
-        matches = dedup.parse_duplicate_indices(response, 1, [coverage])
+        matches = dedup.parse_duplicate_indices(response, 1, coverage)
         receipt["matches"] = matches.get(1, [])
         receipt["result"] = "overlap" if matches else "new"
         if matches:

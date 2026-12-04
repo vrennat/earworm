@@ -114,19 +114,14 @@ def _episode_context(
     return header + "\n".join(lines) + "\n"
 
 
-def build_recent_context(
+def recent_episode_excerpts(
     done_scripts: Path,
     n: int = 3,
     *,
     max_chars_per_episode: int = 6000,
     max_paragraphs: int = 24,
-) -> str:
-    """Show bounded, ordered passages from each recent generated episode.
-
-    The default includes at most 18,000 excerpt characters plus one instruction
-    paragraph. Paragraph labels expose omitted material and original lengths;
-    […] marks shortening within a paragraph. No LLM or audio analysis is used.
-    """
+) -> list[str]:
+    """Return one independently addressable coverage entry per archived episode."""
     if max_chars_per_episode < 1000:
         raise ValueError("max_chars_per_episode must be at least 1000")
     if max_paragraphs < 2:
@@ -146,6 +141,24 @@ def build_recent_context(
         )
         if excerpt:
             episodes.append(excerpt)
+    return episodes
+
+
+def build_recent_context(
+    done_scripts: Path,
+    n: int = 3,
+    *,
+    max_chars_per_episode: int = 6000,
+    max_paragraphs: int = 24,
+) -> str:
+    """Show bounded, ordered passages from each recent generated episode.
+
+    The default includes at most 18,000 excerpt characters plus one instruction
+    paragraph. Paragraph labels expose omitted material and original lengths;
+    […] marks shortening within a paragraph. No LLM or audio analysis is used.
+    """
+    episodes = recent_episode_excerpts(done_scripts, n, max_chars_per_episode=max_chars_per_episode,
+                                      max_paragraphs=max_paragraphs)
     if not episodes:
         return ""
     guidance = (
