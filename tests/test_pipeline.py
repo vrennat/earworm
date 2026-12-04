@@ -469,6 +469,28 @@ def test_possible_repeat_commission_stops_fresh_and_resumed_runs_before_writer()
         config.paths.cache_clear()
 
 
+def test_commission_match_resolves_second_archived_episode():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ctx = context(root)
+        ctx.run_dir.mkdir(exist_ok=True, parents=True)
+        ctx.review_path.write_text(review())
+        recent_script(root)
+        (ctx.done_scripts / "2026-09-05-0003-other.md").write_text("Different episode.")
+        response = '{"decisions":[{"n":1,"matches":[2],"reason":"Shared mechanism"}]}'
+        with patch.object(pipeline.llm, "run_text", return_value=response) as judge:
+            try:
+                pipeline.screen_editorial_commission(ctx, pipeline.PipelineConfig())
+            except pipeline.StageError:
+                pass
+            else:
+                raise AssertionError("Expected overlap")
+        assert "2. Episode: Existing explanation" in judge.call_args.args[0]
+        receipt = json.loads((ctx.run_dir / "commission-screen.json").read_text())
+        assert receipt["result"] == "overlap" and len(receipt["matches"]) == 1
+        assert "transfer of interconnection rights" in receipt["matches"][0]
+
+
 def test_distinct_commission_proceeds_with_configured_timeout_and_route():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()

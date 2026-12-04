@@ -42,8 +42,6 @@ def run_one(topic_id: Optional[int] = None, *, model: Optional[str] = None,
             raise RuntimeError(f"topic {topic_id} not found")
         if row["status"] not in ("pending", "failed"):
             raise RuntimeError(f"topic {row['id']} is '{row['status']}', not runnable")
-        if not db.claim_topic(int(row["id"])):
-            raise RuntimeError(f"topic {row['id']} was claimed by a concurrent run")
     else:
         row = db.claim_next_pending()
         if row is None:
@@ -51,8 +49,22 @@ def run_one(topic_id: Optional[int] = None, *, model: Optional[str] = None,
 
     tid = int(row["id"])
     topic = row["topic"]
-    today = date.today().isoformat()
-    run_id = f"{today}-{tid:04d}-{slugify(topic)}"
+    suffix = f"-{tid:04d}-{slugify(topic)}"
+    # A failed evening slot may be retried on another day. Keep its identity,
+    # stage artifacts and usage ledger together, including previously spent budget.
+    prior = row["run_id"] or ""
+    if row["status"] == "failed":
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}" + re.escape(suffix), prior):
+            raise RuntimeError(f"Cannot verify the previous run for failed topic {tid}; inspect its ledger before retrying.")
+        if not (paths().runs / prior).is_dir():
+            raise RuntimeError(f"Previous run directory missing for failed topic {tid}")
+        today = date.fromisoformat(prior[:10]).isoformat()
+    else:
+        today = date.today().isoformat()
+    run_id = today + suffix
+    if topic_id is not None:
+        if not db.claim_topic(int(row["id"])):
+            raise RuntimeError(f"topic {row['id']} was claimed by a concurrent run")
 
     p = paths()
     p.ensure_dirs()
