@@ -302,16 +302,30 @@ def test_joined_verdict_requires_a_matching_assessment_and_complete_review():
         (joined().replace("Verified evidence.", ""), "failed"),
         (joined().replace("## Factual review", "More notes.\n## Factual review"), "failed"),
         (joined() + "finalEPISODE: HOLD\n", "failed"),
+        ("```\n" + joined() + "```", "failed"),
+        (joined().replace("A supported explanation.", "Do not commission this episode."), "failed"),
+        (review() + "EPISODE: HOLD\n", "failed"),
+        ("My assessment: HOLD.\n" + review(), "failed"),
+        ("Notes.\n" + review() + "cost_per_episode: 10\n", "done"),
     ]:
-        calls, decisions, row, run_dir, tmp = run_with_review(text)
+        calls, decisions, row, run_dir, tmp = run_with_review(text, "EPISODE: PROCEED")
         with tmp:
-            assert row["status"] == expected and not decisions
+            assert row["status"] == expected, text
+            assert decisions == (["review"] if text == joined() else [])
             if expected == "failed":
                 assert calls == ["research", "review"]
             if text in (joined(), joined("HOLD", "HOLD")):
                 assert (run_dir / "review.original.md").read_text() == text
                 assert (run_dir / "review.md").read_text().splitlines()[0] == (
                     "EPISODE: PROCEED" if expected == "done" else "EPISODE: HOLD")
+
+
+def test_joined_approval_without_confirmation_stays_held_on_resume():
+    text = "My assessment: PROCEED. Checked.\nLet me write the finalEPISODE: PROCEED\n" + SECTIONS
+    for answer in ("EPISODE: HOLD", "unclear", TimeoutError("unavailable")):
+        calls, decisions, statuses = _retry_review(text, iter([answer, "EPISODE: PROCEED"]))
+        assert calls == ["research", "review"] and len(decisions) == 1
+        assert statuses == ["failed", "failed"]
 
 
 def test_missing_decision_asks_once_and_unclear_answers_hold():
