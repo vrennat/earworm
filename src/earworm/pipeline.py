@@ -255,8 +255,9 @@ _REVIEW_MARKER = re.compile(
     r"|\bepisode[ \t]*:(?=[ \t]*(?:hold|proceed)\b)"
 )
 _REFUSED_COMMISSION = re.compile(
-    r"(?i)\b(?:do not|don't|cannot|can't|should not|shouldn't)\s+(?:commission|publish|stage|produce|write)"
-    r"\s+(?:it|this|(?:(?:this|the|an?)\s+)?(?:episode|story|script))"
+    r"(?i)\b(?:do not|don't|cannot|can't|should not|shouldn't)\s+"
+    r"(?:commission\s+(?:it|this)|(?:commission|publish|stage|produce|write)\s+"
+    r"(?:(?:this|the|an?)\s+)?(?:episode|story|script))"
     r"(?=[ \t]*(?:[.,;:!?—–]|$)|[ \t]+(?:until|because|unless|yet|at all)\b)"
     r"|(?im:^[ \t]*(?:my assessment|decision|verdict|correction):[ \t]*hold\b)"
 )
@@ -264,7 +265,7 @@ _REFUSED_COMMISSION = re.compile(
 
 def _refuses_commission(text: str) -> bool:
     plain = re.sub(r"[*_`]", "", text)
-    return bool(_REFUSED_COMMISSION.search(plain) or re.search(r"(?im)^[ \t>]*(?:episode)[ \t]*:[ \t]*hold\b", plain))
+    return bool(_REFUSED_COMMISSION.search(plain) or re.search(r"(?i)\b(?:episode|verdict|decision|my assessment|correction)[ \t]*:[ \t]*hold\b", plain))
 
 
 _REVIEW_SECTIONS = ("## Factual review", "## Editorial commission")

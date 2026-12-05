@@ -309,6 +309,8 @@ def test_joined_verdict_requires_a_matching_assessment_and_complete_review():
         (review().replace("A supported explanation.", "Do not commission this episode."), "failed"),
         (review() + "**Verdict: HOLD**\n", "failed"),
         (review() + "**EPISODE:** HOLD\n", "failed"),
+        ("Notes.\n" + review() + "- **EPISODE:** HOLD\n", "failed"),
+        (review().replace("Verified evidence.", "The cost estimate lacks a source. Do not publish it."), "done"),
         (joined() + "The proposed episode lacks support. Do not commission it.", "failed"),
         (review() + "Do not write the episode as a chronology. Open with the worked example.", "done"),
         (review() + "Omit from the episode: the speculative cost estimate.\n", "done"),
