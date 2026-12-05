@@ -259,6 +259,8 @@ def ensure_review_decision(ctx: RunContext, cfg: PipelineConfig, model: Optional
 
     - Exactly one EPISODE marker in the whole review, valid and before the
       sections: it moves to the top. Any other marker shape or count refuses.
+    - A verdict glued to the end of a preamble needs independent agreement
+      from the reviewer's assessment and both complete sections.
     - No marker at all: one bounded call asks what the review concluded. Its
       answer is recorded against the review's hash, so an unclear answer stays
       held on retry instead of being re-asked. A failed call records nothing and
@@ -283,13 +285,34 @@ def ensure_review_decision(ctx: RunContext, cfg: PipelineConfig, model: Optional
     sections = [re.search(rf"(?m)^{re.escape(h)}[ \t]*$", text) for h in _REVIEW_SECTIONS]
     if not all(sections) or sections[0].start() > sections[1].start():
         return
-    markers = list(re.finditer(r"(?im)^.*\bepisode\s*:.*$", text))
+    markers = list(re.finditer(r"(?i)episode\s*:", text))
     if markers:
-        marker = markers[0]
-        if len(markers) != 1 or marker.start() > sections[0].start() or marker.group(0).strip() not in _DECISIONS:
+        if len(markers) != 1 or markers[0].start() >= sections[0].start():
             return
-        decision = marker.group(0).strip()
-        body = (text[:marker.start()] + text[marker.end():].lstrip("\n")).lstrip("\n")
+        start = markers[0].start()
+        line_start = text.rfind("\n", 0, start) + 1
+        line_end = text.find("\n", start)
+        decision = text[start:line_end].strip()
+        if decision not in _DECISIONS:
+            return
+        if text[line_start:start].strip():
+            # Some providers glue the final answer to their preceding notes.
+            # A quoted example or a contradictory assessment is not approval.
+            verdict = decision.split()[-1]
+            assessment = re.search(rf"(?m)^My assessment: {verdict}\.(?: |$)", text[:line_start])
+            if not assessment or text[line_start:start].strip() != "Let me write the final":
+                return
+            remaining = text[:assessment.start()] + text[assessment.end():start] + text[line_end:]
+            if (re.search(r"(?i)\b(?:hold|proceed)\b|<\s*/?\s*review\b", remaining)
+                    or _UNMARKED_VERDICT.search(remaining)
+                    or text[line_end:sections[0].start()].strip()
+                    or any(text.count(heading) != 1 for heading in _REVIEW_SECTIONS)
+                    or not text[sections[0].end():sections[1].start()].strip()
+                    or not text[sections[1].end():].strip()):
+                return
+            body = text
+        else:
+            body = (text[:line_start] + text[line_end:].lstrip("\n")).lstrip("\n")
     else:
         if _UNMARKED_VERDICT.search(text) or re.search(r"<\s*/?\s*review\b", text, re.I):
             return

@@ -289,6 +289,31 @@ def test_buried_decision_line_is_moved_to_top_without_an_extra_call():
         assert (run_dir / "review.md").read_text().startswith("EPISODE: HOLD\n")
 
 
+def test_joined_verdict_requires_a_matching_assessment_and_complete_review():
+    def joined(assessment="PROCEED", verdict="PROCEED"):
+        return f"My assessment: {assessment}. Evidence checked.\nLet me write the finalEPISODE: {verdict}\n\n" + SECTIONS
+
+    for text, expected in [
+        (joined(), "done"),
+        (joined("HOLD", "HOLD"), "failed"),
+        (joined("HOLD"), "failed"),
+        (joined().replace("My assessment:", "An example:"), "failed"),
+        (joined() + "Correction: hold.\n", "failed"),
+        (joined().replace("Verified evidence.", ""), "failed"),
+        (joined().replace("## Factual review", "More notes.\n## Factual review"), "failed"),
+        (joined() + "finalEPISODE: HOLD\n", "failed"),
+    ]:
+        calls, decisions, row, run_dir, tmp = run_with_review(text)
+        with tmp:
+            assert row["status"] == expected and not decisions
+            if expected == "failed":
+                assert calls == ["research", "review"]
+            if text in (joined(), joined("HOLD", "HOLD")):
+                assert (run_dir / "review.original.md").read_text() == text
+                assert (run_dir / "review.md").read_text().splitlines()[0] == (
+                    "EPISODE: PROCEED" if expected == "done" else "EPISODE: HOLD")
+
+
 def test_missing_decision_asks_once_and_unclear_answers_hold():
     text = "The SEC page returns empty.\n\n" + SECTIONS
     for answer, status in (("EPISODE: PROCEED", "done"), ("EPISODE: HOLD", "failed"),
