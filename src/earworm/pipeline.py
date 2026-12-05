@@ -247,6 +247,27 @@ def validate_script(text: str, ctx: RunContext) -> None:
 _DECISIONS = ("EPISODE: PROCEED", "EPISODE: HOLD")
 _UNMARKED_VERDICT = re.compile(
     r"\b(?:HOLD|PROCEED)\b|(?i:\bepisode\b\W{0,3}(?:hold|proceed)\b|\b(?:decision|verdict)\s*\W{0,3}\s*[:：—–-])")
+# A label at the start of a line is a marker even if its value is malformed.
+# Inside ordinary prose only an explicit verdict (or the known joined form)
+# counts. "Omit from the episode: the estimate" is an editorial instruction.
+_REVIEW_MARKER = re.compile(
+    r"(?im)^[ \t]*episode[ \t]*:|(?<=Let me write the final)episode[ \t]*:"
+    r"|\bepisode[ \t]*:(?=[ \t]*(?:hold|proceed)\b)"
+)
+_REFUSED_COMMISSION = re.compile(
+    r"(?i)\b(?:do not|don't|cannot|can't|should not|shouldn't)\s+"
+    r"(?:commission\s+(?:it|this)|(?:commission|publish|stage|produce|write)\s+"
+    r"(?:(?:this|the|an?)\s+)?(?:episode|story|script))"
+    r"(?=[ \t]*(?:[.,;:!?—–]|$)|[ \t]+(?:until|because|unless|yet|at all)\b)"
+    r"|(?im:^[ \t]*(?:my assessment|decision|verdict|correction):[ \t]*hold\b)"
+)
+
+
+def _refuses_commission(text: str) -> bool:
+    plain = re.sub(r"[*_`]", "", text)
+    return bool(_REFUSED_COMMISSION.search(plain) or re.search(r"(?i)\b(?:episode|verdict|decision|my assessment|correction)[ \t]*:[ \t]*hold\b", plain))
+
+
 _REVIEW_SECTIONS = ("## Factual review", "## Editorial commission")
 
 
@@ -259,6 +280,9 @@ def ensure_review_decision(ctx: RunContext, cfg: PipelineConfig, model: Optional
 
     - Exactly one EPISODE marker in the whole review, valid and before the
       sections: it moves to the top. Any other marker shape or count refuses.
+    - A verdict glued to the end of a preamble needs independent agreement
+      from the reviewer's assessment. For PROCEED, confirm the decision against
+      the full review, including corrections in its preamble.
     - No marker at all: one bounded call asks what the review concluded. Its
       answer is recorded against the review's hash, so an unclear answer stays
       held on retry instead of being re-asked. A failed call records nothing and
@@ -270,8 +294,8 @@ def ensure_review_decision(ctx: RunContext, cfg: PipelineConfig, model: Optional
       that could close the review tags is refused without a call: an explicit
       verdict is never reinterpreted by a model.
 
-    The original text is kept in review.original.md, and the full original
-    text, including any preamble, stays below the decision line.
+    Preserve the original in review.original.md. On a joined verdict retain
+    the two editorial sections as the writing brief.
     """
     if not ctx.review_enabled or not ctx.review_path.exists():
         return
@@ -283,15 +307,45 @@ def ensure_review_decision(ctx: RunContext, cfg: PipelineConfig, model: Optional
     sections = [re.search(rf"(?m)^{re.escape(h)}[ \t]*$", text) for h in _REVIEW_SECTIONS]
     if not all(sections) or sections[0].start() > sections[1].start():
         return
-    markers = list(re.finditer(r"(?im)^.*\bepisode\s*:.*$", text))
+    markers = list(_REVIEW_MARKER.finditer(text))
+    classify = not markers
+    body = text.lstrip("\n")
     if markers:
-        marker = markers[0]
-        if len(markers) != 1 or marker.start() > sections[0].start() or marker.group(0).strip() not in _DECISIONS:
+        if len(markers) != 1 or markers[0].start() >= sections[0].start():
             return
-        decision = marker.group(0).strip()
-        body = (text[:marker.start()] + text[marker.end():].lstrip("\n")).lstrip("\n")
-    else:
-        if _UNMARKED_VERDICT.search(text) or re.search(r"<\s*/?\s*review\b", text, re.I):
+        if re.search(r"(?m)^[ \t]*(?:```|~~~)", text[:sections[0].start()]):
+            return
+        start = markers[0].start()
+        line_start = text.rfind("\n", 0, start) + 1
+        line_end = text.find("\n", start)
+        decision = text[start:line_end].strip()
+        if decision not in _DECISIONS:
+            return
+        if text[line_start:start].strip():
+            # Some providers glue the final answer to their preceding notes.
+            # A quoted example or a contradictory assessment is not approval.
+            verdict = decision.split()[-1]
+            assessment = re.search(rf"(?m)^My assessment: {verdict}\.(?: |$)", text[:line_start])
+            if not assessment or text[line_start:start].strip() != "Let me write the final":
+                return
+            remaining = text[:assessment.start()] + text[assessment.end():start] + text[line_end:]
+            if (re.search(r"(?i)\b(?:hold|proceed)\b|<\s*/?\s*review\b", remaining)
+                    or re.search(r"(?m)^[ \t]*(?:```|~~~)", text)
+                    or (verdict == "PROCEED" and _refuses_commission(text))
+                    or _UNMARKED_VERDICT.search(remaining)
+                    or text[line_end:sections[0].start()].strip()
+                    or any(text.count(heading) != 1 for heading in _REVIEW_SECTIONS)
+                    or not text[sections[0].end():sections[1].start()].strip()
+                    or not text[sections[1].end():].strip()):
+                return
+            classify = decision == "EPISODE: PROCEED"
+            body = text[sections[0].start():]
+        else:
+            body = (text[:line_start] + text[line_end:].lstrip("\n")).lstrip("\n")
+    elif _UNMARKED_VERDICT.search(text) or re.search(r"<\s*/?\s*review\b", text, re.I):
+        return
+    if classify:
+        if _refuses_commission(text):
             return
         record = ctx.run_dir / "review.decision.json"
         digest = hashlib.sha256(text.encode()).hexdigest()
@@ -302,6 +356,10 @@ def ensure_review_decision(ctx: RunContext, cfg: PipelineConfig, model: Optional
             answer = None
         if answer is None:
             try:
+                if markers:
+                    # Once a joined approval is sent for confirmation, retries
+                    # cannot spend again even if interrupted during the call.
+                    record.write_text(json.dumps({"review_sha256": digest, "answer": "unconfirmed"}) + "\n")
                 prompt = llm.render_prompt(ctx.prompts / "review_decision.md", review_content=text)
                 timeout = cfg.for_stage("review").timeout
                 answer = llm.run_text(prompt, cwd=ctx.root, timeout=120 if timeout is None else min(timeout, 300),
@@ -312,8 +370,8 @@ def ensure_review_decision(ctx: RunContext, cfg: PipelineConfig, model: Optional
             record.write_text(json.dumps({"review_sha256": digest, "answer": answer}) + "\n")
         if answer not in _DECISIONS:
             return
-        decision, body = answer, text.lstrip("\n")
-    (ctx.run_dir / "review.original.md").write_text(text)
+        decision = answer
+    (ctx.run_dir / "review.original.md").write_bytes(raw)
     ctx.review_path.write_text(f"{decision}\n\n{body}")
     state_path = ctx.run_dir / "review.state.json"
     try:
@@ -329,9 +387,13 @@ def require_episode_approval(ctx: RunContext) -> None:
     """Fail closed on fresh or resumed evidence reviews before spending on prose."""
     if not ctx.review_enabled:
         return
-    lines = _read(ctx.review_path).splitlines()
+    text = _read(ctx.review_path)
+    lines = text.splitlines()
     decision = lines[0] if lines else ""
     if decision == "EPISODE: PROCEED":
+        if (len(_REVIEW_MARKER.findall(text)) != 1
+                or _refuses_commission(text)):
+            raise StageError("review", ValueError("Conflicting or repeated episode verdict; inspect review.md."))
         return
     if decision == "EPISODE: HOLD":
         reason = "Evidence review put this episode on HOLD; see review.md before retrying."

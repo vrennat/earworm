@@ -289,6 +289,55 @@ def test_buried_decision_line_is_moved_to_top_without_an_extra_call():
         assert (run_dir / "review.md").read_text().startswith("EPISODE: HOLD\n")
 
 
+def test_joined_verdict_requires_a_matching_assessment_and_complete_review():
+    def joined(assessment="PROCEED", verdict="PROCEED"):
+        return f"My assessment: {assessment}. Evidence checked.\nLet me write the finalEPISODE: {verdict}\n\n" + SECTIONS
+
+    for text, expected in [
+        (joined(), "done"),
+        (joined("HOLD", "HOLD"), "failed"),
+        (joined("HOLD"), "failed"),
+        (joined().replace("My assessment:", "An example:"), "failed"),
+        (joined() + "Correction: hold.\n", "failed"),
+        (joined().replace("Verified evidence.", ""), "failed"),
+        (joined().replace("## Factual review", "More notes.\n## Factual review"), "failed"),
+        (joined() + "finalEPISODE: HOLD\n", "failed"),
+        ("```\n" + joined() + "```", "failed"),
+        (joined().replace("A supported explanation.", "Do not commission this episode."), "failed"),
+        (joined().replace("Let me write", "Correction: Do not commission this episode.\nLet me write"), "failed"),
+        ("Example:\n```text\nEPISODE: PROCEED\n```\n" + SECTIONS, "failed"),
+        (review().replace("A supported explanation.", "Do not commission this episode."), "failed"),
+        (review() + "**Verdict: HOLD**\n", "failed"),
+        (review() + "**EPISODE:** HOLD\n", "failed"),
+        ("Notes.\n" + review() + "- **EPISODE:** HOLD\n", "failed"),
+        (review().replace("Verified evidence.", "The cost estimate lacks a source. Do not publish it."), "done"),
+        (joined() + "The proposed episode lacks support. Do not commission it.", "failed"),
+        (review() + "Do not write the episode as a chronology. Open with the worked example.", "done"),
+        (review() + "Omit from the episode: the speculative cost estimate.\n", "done"),
+        (review() + "EPISODE: HOLD\n", "failed"),
+        ("My assessment: HOLD.\n" + review(), "failed"),
+        ("Notes.\n" + review() + "cost_per_episode: 10\n", "done"),
+    ]:
+        calls, decisions, row, run_dir, tmp = run_with_review(text, "EPISODE: PROCEED")
+        with tmp:
+            assert row["status"] == expected, text
+            assert decisions == (["review"] if text == joined() else [])
+            if expected == "failed":
+                assert calls == ["research", "review"]
+            if text in (joined(), joined("HOLD", "HOLD")):
+                assert (run_dir / "review.original.md").read_text() == text
+                assert (run_dir / "review.md").read_text().splitlines()[0] == (
+                    "EPISODE: PROCEED" if expected == "done" else "EPISODE: HOLD")
+
+
+def test_joined_approval_without_confirmation_stays_held_on_resume():
+    text = "My assessment: PROCEED. Checked.\nLet me write the finalEPISODE: PROCEED\n" + SECTIONS
+    for answer in ("EPISODE: HOLD", "unclear", TimeoutError("unavailable")):
+        calls, decisions, statuses = _retry_review(text, iter([answer, "EPISODE: PROCEED"]))
+        assert calls == ["research", "review"] and len(decisions) == 1
+        assert statuses == ["failed", "failed"]
+
+
 def test_missing_decision_asks_once_and_unclear_answers_hold():
     text = "The SEC page returns empty.\n\n" + SECTIONS
     for answer, status in (("EPISODE: PROCEED", "done"), ("EPISODE: HOLD", "failed"),
