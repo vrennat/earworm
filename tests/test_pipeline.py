@@ -4,11 +4,13 @@ import json
 import os
 import sys
 import tempfile
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from earworm import config, db, pipeline, runner
+from earworm import autogen, cli, config, db, llm, pipeline, runner
 
 
 def context(root):
@@ -256,6 +258,160 @@ def test_proceed_review_runs_full_pipeline_and_reaches_inbox():
             assert Path(result["script_path"]).exists()
             assert db.get_topic(tid)["status"] == "done"
         config.paths.cache_clear()
+
+
+@contextmanager
+def slot(*topics):
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"EARWORM_HOME": tmp}):
+        config.paths.cache_clear()
+        root = Path(tmp).resolve()
+        context(root)
+        db.init()
+        for topic in topics:
+            db.add_topic(topic)
+        output = StringIO()
+        with redirect_stdout(output), redirect_stderr(output), patch.object(
+            llm, "_attempt", side_effect=AssertionError("unexpected dispatch")
+        ) as attempt:
+            yield root, output, attempt
+        config.paths.cache_clear()
+
+
+def run_reviews(*reviews, args=()):
+    calls = []
+    responses = iter(reviews)
+    def run(prompt, **kwargs):
+        text = next(responses) if kwargs["stage"] == "review" else ""
+        fake_model(text, calls)(prompt, **kwargs)
+    with patch.object(llm, "run", run):
+        return cli.main(["run", *args]), calls
+
+
+def statuses():
+    return [row["status"] for row in sorted(db.list_topics(), key=lambda r: r["id"])]
+
+
+def test_slot_hold_replaces_once_in_queue_order():
+    with slot("First", "Later") as (_, output, _):
+        db.add_topic("Urgent", priority=2)
+        code, calls = run_reviews(review("HOLD"), review())
+        assert code == 0, output.getvalue()
+        assert statuses() == ["done", "pending", "failed"]
+        assert calls == ["research", "review"] * 2 + ["script", "script_review", "revise"]
+        assert "#3" in output.getvalue() and "HOLD" in output.getvalue() and "done #1" in output.getvalue()
+    with slot("First", "Second", "Third"):
+        code, calls = run_reviews(review("HOLD"), review("HOLD"))
+        assert code == 1 and statuses() == ["failed", "failed", "pending"]
+        assert calls == ["research", "review"] * 2
+
+
+def test_slot_commission_overlap_prefers_another_lesson():
+    with slot("General", "Worked example: one", "Worked example: two") as (root, output, _):
+        recent_script(root)
+        answers = ['{"decisions":[{"n":1,"matches":[1],"reason":"Same story"}]}',
+                   '{"decisions":[{"n":1,"matches":[],"reason":"Distinct"}]}']
+        with patch.object(llm, "run_text", side_effect=answers):
+            code, calls = run_reviews(review(), review(), args=["--lesson"])
+        assert code == 0 and statuses() == ["pending", "failed", "done"], output.getvalue()
+        assert calls[:4] == ["research", "review"] * 2
+        assert "may repeat recent narration" in output.getvalue()
+
+
+def test_slot_refuses_unclear_verdicts_and_provider_errors_without_replacement():
+    for text in (review("MAYBE"), review() + review("HOLD"), review("HOLD") + review(),
+                 review("HOLD") + "Verdict — PROCEED", review("HOLD") + "Decision: PROCEED",
+                 review("HOLD") + "**EPISODE:** PROCEED", review()):
+        with slot("First", "Second") as (root, _, _):
+            recent_script(root)
+            with patch.object(llm, "run_text", side_effect=llm.LLMError("provider failed")):
+                code, calls = run_reviews(text, review())
+            assert code == 1 and statuses() == ["failed", "pending"]
+            assert calls == ["research", "review"]
+
+
+def test_manual_runs_do_not_replace():
+    with slot("First", "Second"):
+        assert run_reviews(review("HOLD"), args=["--id", "1"])[0] == 1
+        assert statuses() == ["failed", "pending"]
+    with slot("First", "Second") as (_, output, _):
+        assert run_reviews(review("HOLD"), review(), args=["--all"])[0] == 1
+        assert statuses() == ["failed", "done"]
+        assert "drained 1, failed 1" in output.getvalue()
+
+
+def test_slot_empty_queue_discovers_under_remaining_budget_and_retry_keeps_charge():
+    for lesson in (False, True):
+        prefix = "Worked example: " if lesson else ""
+        with slot(prefix + "First") as (root, output, attempt):
+            (root / "config").mkdir()
+            (root / "config/llm.toml").write_text("[llm]\nrun_budget_usd = 1\n")
+            attempt.side_effect = [
+                dict(result=text, failure=None, budget_charge_usd=charge)
+                for text, charge in [("Research", .25), (review("HOLD"), .5), ("TOPIC: Second", .25)]
+            ]
+            assert cli.main(["run", "--lesson"] if lesson else ["run"]) == 1
+            assert statuses() == ["failed", "failed"], output.getvalue()
+            assert db.get_topic(2)["topic"] == prefix + "Second"
+            assert "run budget is exhausted" in db.get_topic(2)["notes"]
+            assert cli.main(["run", "--id", "2"]) == 1
+            assert "run budget is exhausted" in db.get_topic(2)["notes"]
+            assert [c.kwargs["allowance"] for c in attempt.call_args_list] == [1, .75, .25]
+            ledger = root / "runs" / db.get_topic(2)["run_id"] / "usage.jsonl"
+            assert llm._committed(llm._events(ledger)) == 1
+
+
+def test_slot_discovery_adds_nothing():
+    with slot("First"), patch.object(autogen, "generate", return_value=[]) as generate:
+        assert run_reviews(review("HOLD"))[0] == 1
+        assert statuses() == ["failed"]
+        generate.assert_called_once()
+
+
+def test_slot_carry_write_failure_cannot_grant_a_fresh_budget_on_retry():
+    for requeued in (False, True):
+        with slot("First", "Second") as (root, _, _), patch.object(llm, "_ledger_append", side_effect=OSError("disk full")):
+            if requeued:
+                prior = "2026-01-01-0002-second"
+                (root / "runs" / prior).mkdir()
+                db.mark_running(2, prior)
+                db.reset_stale_running()
+            assert run_reviews(review("HOLD"))[0] == 1
+            assert statuses() == ["failed", "failed"]
+            assert run_reviews(review(), args=["--id", "2"]) == (1, [])
+
+
+def test_slot_requeued_after_crash_keeps_its_original_ledger():
+    with slot("First", "Second") as (root, _, attempt):
+        (root / "config").mkdir()
+        (root / "config/llm.toml").write_text("[llm]\nrun_budget_usd = 1\n")
+        attempt.side_effect = [dict(result="Research", failure=None, budget_charge_usd=.25),
+                               dict(result=review("HOLD"), failure=None, budget_charge_usd=.5),
+                               KeyboardInterrupt()]
+        try:
+            cli.main(["run"])
+        except KeyboardInterrupt:
+            pass
+        assert db.reset_stale_running() == 1
+        with patch.object(runner, "date", wraps=runner.date) as clock:
+            clock.today.return_value = clock.fromisoformat("2099-01-01")
+            assert cli.main(["run"]) == 1
+        assert "run budget is exhausted" in db.get_topic(2)["notes"]
+        assert [c.kwargs["allowance"] for c in attempt.call_args_list] == [1, .75, .25]
+
+
+def test_screened_out_lesson_falls_back_and_can_still_replace():
+    with slot("First", "Second") as (_, output, _), patch.object(autogen, "generate", return_value=[]) as generate:
+        code, calls = run_reviews(review("HOLD"), review(), args=["--lesson"])
+        assert code == 0 and statuses() == ["failed", "done"], output.getvalue()
+        assert calls[:4] == ["research", "review"] * 2
+        assert "falling back" in output.getvalue().lower()
+        generate.assert_called_once()
+    with slot() as (_, output, _), patch.object(autogen, "generate", return_value=[]):
+        assert cli.main(["run", "--lesson"]) == 1
+        assert "No new worked example passed topic screening." in output.getvalue()
+    with slot("Pending"), patch.object(autogen, "generate", side_effect=llm.LLMError("Incomplete screening")):
+        assert run_reviews(review(), args=["--lesson"])[0] == 1
+        assert statuses() == ["pending"]
 
 
 def test_hold_and_malformed_reviews_stop_before_writer_even_when_resumed():

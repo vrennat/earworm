@@ -18,6 +18,7 @@ import re
 import sys
 import time
 from datetime import date
+from pathlib import Path
 
 from . import llm, db, dedup, pipeline
 from .config import paths, pipeline_config
@@ -115,7 +116,12 @@ def _valid_proposals(text: str, pool: int) -> bool:
     return True
 
 
-def generate(count: int = 3, model: str | None = None, *, use_sources: bool = True, lesson: bool = False) -> list[str]:
+def discovery_ledger() -> Path:
+    return paths().runs / f"autogen-{time.time_ns()}" / "usage.jsonl"
+
+
+def generate(count: int = 3, model: str | None = None, *, use_sources: bool = True,
+             lesson: bool = False, ledger_path: Path | None = None) -> list[str]:
     """Propose, screen, and queue fresh auto topics for a quota of `count`.
 
     Asks the model for `count + _CANDIDATE_MARGIN` candidates so the lossy dedup
@@ -150,7 +156,7 @@ def generate(count: int = 3, model: str | None = None, *, use_sources: bool = Tr
     sc = cfg.for_stage("autogen")
     chosen = pipeline.resolve_model(model, sc.model, cfg.default_model)
     timeout = 300 if sc.timeout is None else sc.timeout
-    ledger = p.runs / f"autogen-{time.time_ns()}" / "usage.jsonl"
+    ledger = ledger_path or discovery_ledger()
     text = llm.run_text(
         prompt, cwd=p.root, timeout=timeout, model=chosen,
         allowed_tools=DISCOVERY_TOOLS if use_sources else None,
@@ -216,7 +222,11 @@ def next_lesson_id(model: str | None = None) -> int:
         return int(row["id"])
     added = generate(count=1, model=model, lesson=True)
     if not added:
-        raise llm.LLMError("No new worked example passed topic screening.")
+        row = db.next_pending()
+        if row is None:
+            raise llm.LLMError("No new worked example passed topic screening.")
+        print(f"No new worked example passed topic screening. Falling back to queued topic #{row['id']}.")
+        return int(row["id"])
     row = db.find_duplicate_topic(added[0])
     if row is None or row["status"] != "pending":
         raise llm.LLMError("The selected lesson is no longer pending.")

@@ -126,11 +126,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 1 if failed else 0
 
     try:
-        topic_id = args.id
-        if args.lesson:
-            from .autogen import next_lesson_id
-            topic_id = next_lesson_id(model=args.model)
-        result = runner.run_one(topic_id=topic_id, model=args.model, stage_for_render=not args.no_stage)
+        if args.id is None:
+            result = runner.run_slot(lesson=args.lesson, model=args.model, stage_for_render=not args.no_stage)
+        else:
+            result = runner.run_one(topic_id=args.id, model=args.model, stage_for_render=not args.no_stage)
     except Exception as exc:  # noqa: BLE001
         print(f"run failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
