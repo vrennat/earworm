@@ -135,6 +135,56 @@ def test_writer_allowance_changes_do_not_invalidate_completed_research():
         assert not pipeline.can_resume(stage, ctx, cfg)
 
 
+def test_script_fences_removed_before_validation_and_snapshot():
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx = context(Path(tmp))
+        ctx.review_path.write_text(review())
+        ctx.staged_script.write_text(script(ctx))
+        ctx.script_review_path.write_text("Revise the opening.")
+        expected = script(ctx).replace("title: A test", 'title: "Revised"\ndescription: "A test"') + "\n"
+        header, body = expected.split("\n\n", 1)
+        for name, output in (
+            ("revise", f"```yaml\n{header}\n```\n\n{body}"),
+            ("script", f"```markdown\n{expected}```\n"),
+            ("script", f"```\n{expected}```"),
+        ):
+            def fake(prompt, **kwargs):
+                kwargs["expect_file"].write_text(output)
+            pipeline.run_stage(pipeline.stage_by_name(name), ctx, pipeline.PipelineConfig(), _run=fake)
+            assert ctx.staged_script.read_text() == expected
+            assert (ctx.run_dir / f"{name}.output.md").read_text() == expected
+            state = json.loads((ctx.run_dir / f"{name}.state.json").read_text())
+            assert state["artifact"] == hashlib.sha256(expected.encode()).hexdigest()
+
+
+def test_script_fences_do_not_hide_invalid_output():
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx = context(Path(tmp))
+        ctx.review_path.write_text(review())
+        text = script(ctx) + "\n"
+        unchanged = (
+            "```yaml\n" + text,
+            f"```python\n{text}```",
+            f"```\n{text}```\nMore prose.",
+            text + "```\nExample\n```",
+        )
+        for output in unchanged + (
+            "```md\n" + text.replace("title: A test", "") + "```",
+            "```md\n" + text.replace(ctx.date, "2000-01-01", 1) + "```",
+            "```md\n" + text.replace(str(ctx.report_path), "/wrong") + "```",
+        ):
+            def fake(prompt, **kwargs):
+                kwargs["expect_file"].write_text(output)
+            try:
+                pipeline.run_stage(pipeline.stage_by_name("script"), ctx, pipeline.PipelineConfig(), _run=fake)
+            except pipeline.StageError as exc:
+                assert isinstance(exc.cause, ValueError)
+                if output in unchanged:
+                    assert ctx.staged_script.read_text() == output
+            else:
+                raise AssertionError(f"Invalid script accepted: {output}")
+
+
 def test_invalid_script_stops_before_handoff_and_empty_review_succeeds():
     with tempfile.TemporaryDirectory() as tmp:
         ctx = context(Path(tmp))

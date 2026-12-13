@@ -234,6 +234,21 @@ def can_resume(stage: Stage, ctx: RunContext, cfg: PipelineConfig, cli_model: Op
         return False
 
 
+def _unwrap_script_fence(text: str) -> str:
+    """Remove a single wrapper around the front matter or the whole script."""
+    opening, _, rest = text.partition("\n")
+    if not re.fullmatch(r"```(?:ya?ml|markdown|md)?", opening.strip(), re.I):
+        return text
+    closing = re.search(r"^[ \t]*```[ \t]*(?:\n|$)", rest, re.M)
+    if not closing:
+        return text
+    inside, after = rest[:closing.start()], rest[closing.end():]
+    meta, body = _parse_frontmatter(inside)
+    if not meta or (body.strip() and after.strip()):
+        return text
+    return inside + after
+
+
 def validate_script(text: str, ctx: RunContext) -> None:
     meta, body = _parse_frontmatter(text)
     if not meta.get("title") or meta.get("date") != ctx.date or meta.get("report_path") != str(ctx.report_path):
@@ -480,8 +495,12 @@ def run_stage(stage: Stage, ctx: RunContext, cfg: PipelineConfig, *,
         if stage.name == "review":
             ensure_review_decision(ctx, cfg, resolve_model(cli_model, sc.model, cfg.default_model))
         if stage.name in {"script", "revise"}:
-            validate_script(expect.read_text(), ctx)
-            (ctx.run_dir / f"{stage.name}.output.md").write_text(expect.read_text())
+            raw = expect.read_text()
+            script = _unwrap_script_fence(raw)
+            if script != raw:
+                expect.write_text(script)
+            validate_script(script, ctx)
+            (ctx.run_dir / f"{stage.name}.output.md").write_text(script)
         state = {"inputs": fingerprint, "artifact": hashlib.sha256(expect.read_bytes()).hexdigest()}
         (ctx.run_dir / f"{stage.name}.state.json").write_text(json.dumps(state) + "\n")
     except Exception as exc:
