@@ -43,16 +43,37 @@ fi
 
 # 1. Crash recovery: a SIGKILLed prior run leaves its topic 'running' and
 #    next_pending() ignores 'running' rows, so it would be orphaned. Requeue it.
-"${EARWORM[@]}" reset-stale
+if ! "${EARWORM[@]}" reset-stale; then
+    echo "[daily] reset-stale failed; stopping" >&2
+    exit 1
+fi
 
 # 2. Top up to the day's quota. autogen only fires for the shortfall, so the
 #    buffer can't grow unbounded. sqlite3 ships with macOS; the db path is fixed
 #    by project_root() (repo root).
-pending="$(/usr/bin/sqlite3 "$DB" "SELECT COUNT(*) FROM topics WHERE status='pending';" 2>/dev/null || echo 0)"
+count_pending() {
+    if ! pending="$(/usr/bin/sqlite3 "$DB" "SELECT COUNT(*) FROM topics WHERE status='pending';")"; then
+        echo "[daily] pending-topic query failed; stopping" >&2
+        return 1
+    fi
+    if ! [[ "$pending" =~ ^[0-9]+$ ]]; then
+        echo "[daily] invalid pending-topic count; stopping" >&2
+        return 1
+    fi
+}
+count_pending || exit 1
 need=$(( EPISODES_PER_DAY - ${pending:-0} ))
 if [ "$need" -gt 0 ]; then
     echo "[daily] $pending pending, need $EPISODES_PER_DAY -> autogen --count $need"
-    "${EARWORM[@]}" autogen --count "$need"
+    if ! "${EARWORM[@]}" autogen --count "$need"; then
+        echo "[daily] autogen failed; stopping before run" >&2
+        exit 1
+    fi
+    count_pending || exit 1
+    if [ "$pending" -lt "$EPISODES_PER_DAY" ]; then
+        echo "[daily] insufficient screened topics after autogen; stopping before run" >&2
+        exit 1
+    fi
 else
     echo "[daily] $pending pending topic(s) in queue (>= $EPISODES_PER_DAY) -> draining $EPISODES_PER_DAY"
 fi

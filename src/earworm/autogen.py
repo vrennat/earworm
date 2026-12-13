@@ -94,6 +94,27 @@ def _parse_proposals(text: str, count: int | None = None) -> list[tuple[str, int
     return out[:count] if count else out
 
 
+def _valid_proposals(text: str, pool: int) -> bool:
+    """Require bounded, explicitly marked subjects before any screening/queue write.
+
+    A smaller complete batch is still useful; dedup can reject candidates anyway.
+    Never reinterpret an unmarked analysis as topics through the legacy parser.
+    """
+    # Providers may separate otherwise complete marked topics with blank lines.
+    # Treat that whitespace as formatting; every content line still needs the
+    # exact marker and the same word/count bounds before novelty screening.
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not 1 <= len(lines) <= pool:
+        return False
+    for line in lines:
+        match = re.fullmatch(r"TOPIC:\s+(.+)", line, re.IGNORECASE)
+        if not match or len(match[1].split()) > 60:
+            return False
+        if len(_parse_proposals(line)) != 1:
+            return False
+    return True
+
+
 def generate(count: int = 3, model: str | None = None, *, use_sources: bool = True, lesson: bool = False) -> list[str]:
     """Propose, screen, and queue fresh auto topics for a quota of `count`.
 
@@ -134,7 +155,14 @@ def generate(count: int = 3, model: str | None = None, *, use_sources: bool = Tr
         prompt, cwd=p.root, timeout=timeout, model=chosen,
         allowed_tools=DISCOVERY_TOOLS if use_sources else None,
         stage="autogen", ledger_path=ledger,
+        output_contract=(f"Return exactly {pool} lines beginning TOPIC: and nothing else. "
+                         "Each is a self-contained subject and question of at most 60 words, including any URL. "
+                         "Do not output the lane tally, analysis, preamble, headings, or source list."),
+        validate_output=lambda response: _valid_proposals(response, pool),
     )
+
+    if not _valid_proposals(text, pool):
+        raise llm.LLMError("Malformed topic output; no proposals queued.")
 
     proposals = _parse_proposals(text, pool)
 

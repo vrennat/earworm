@@ -7,6 +7,8 @@ interface Limits {
   max_price_output: number; budget_usd: number; deadline_ms: number;
   audit_path: string; tools: string[];
   request_reasoning_effort?: string;
+  thinking?: string;
+  output_contract?: string;
 }
 
 function stop(message: string): never {
@@ -72,6 +74,17 @@ export default function (pi: ExtensionAPI): void {
       if (!["none", "low", "medium", "high"].includes(limits.request_reasoning_effort)) stop("Invalid explicit reasoning effort.");
       payload.reasoning_effort = limits.request_reasoning_effort;
     }
+    // Pi's off setting can omit the wire control. DeepSeek then defaults to
+    // thinking and spends the shared completion allowance before finishing.
+    const deepseek = limits.provider === "deepseek" ||
+      (limits.provider === "openrouter" && limits.model.startsWith("deepseek/"));
+    if (deepseek && ((limits.thinking === "off" && !limits.request_reasoning_effort) || limits.request_reasoning_effort === "none")) {
+      delete payload.reasoning_effort;
+      delete payload.reasoning;
+      delete payload.thinking;
+      if (limits.provider === "openrouter") payload.reasoning = { enabled: false };
+      else payload.thinking = { type: "disabled" };
+    }
     if (limits.provider === "openrouter") {
       payload.provider = {
         allow_fallbacks: false,
@@ -88,7 +101,8 @@ export default function (pi: ExtensionAPI): void {
       payload.tool_choice = "none";
       payload.messages = [...payload.messages, { role: "user", content:
         "The retrieval or request budget is ending. Write the final requested artifact now using available evidence. " +
-        "Do not call tools. Mark unsupported points as gaps or omit them; do not invent missing evidence." }];
+        "Do not call tools. Mark unsupported points as gaps or omit them; do not invent missing evidence. " +
+        (limits.output_contract ?? "") }];
     }
     // Count the complete body, including the final-writing instruction and
     // routing caps. UTF-8 bytes conservatively overcount text input tokens.
