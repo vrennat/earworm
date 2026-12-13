@@ -249,28 +249,29 @@ def list_topics(limit: int = 50) -> list[sqlite3.Row]:
 # Run order for the queue: highest priority first, then oldest-id (FIFO) within a
 # priority band. Kept identical in `next_pending` (peek) and `claim_next_pending`
 # (atomic take) so the row a caller peeks is the row it claims.
-_QUEUE_ORDER = "ORDER BY priority DESC, id ASC"
+_QUEUE_ORDER = "priority DESC, id ASC"
 
 
 def next_pending() -> Optional[sqlite3.Row]:
     with connect() as conn:
         return conn.execute(
-            f"SELECT * FROM topics WHERE status='pending' {_QUEUE_ORDER} LIMIT 1"
+            f"SELECT * FROM topics WHERE status='pending' ORDER BY {_QUEUE_ORDER} LIMIT 1"
         ).fetchone()
 
 
-def claim_next_pending() -> Optional[sqlite3.Row]:
+def claim_next_pending(*, topic_id: int | None = None, prefer_lesson: bool = False) -> Optional[sqlite3.Row]:
     """Atomically claim the highest-priority pending topic (status -> running),
-    breaking ties by age.
+    breaking ties by age. Optionally restrict to a selected ID or put lessons first.
 
     A single guarded UPDATE, so two concurrent runners (the daily launchd job
     overlapping a manual run) can never both take the same row. run_id is
     backfilled by mark_running once the caller has derived it from the row."""
+    preference = "(topic LIKE 'Worked example: %') DESC, " if prefer_lesson else ""
     with connect() as conn:
         return conn.execute(
             "UPDATE topics SET status='running', notes=NULL "
-            f"WHERE id=(SELECT id FROM topics WHERE status='pending' {_QUEUE_ORDER} LIMIT 1) "
-            "RETURNING *"
+            "WHERE id=(SELECT id FROM topics WHERE status='pending' AND id=COALESCE(?, id) "
+            f"ORDER BY {preference}{_QUEUE_ORDER} LIMIT 1) RETURNING *", (topic_id,)
         ).fetchone()
 
 
@@ -307,11 +308,11 @@ def mark_done(topic_id: int, report_path: str, script_path: str) -> None:
         )
 
 
-def mark_failed(topic_id: int, error: str) -> None:
+def mark_failed(topic_id: int, error: str, *, clear_run_id: bool = False) -> None:
     with connect() as conn:
         conn.execute(
-            "UPDATE topics SET status='failed', notes=? WHERE id=?",
-            (error[:4000], topic_id),
+            "UPDATE topics SET status='failed', notes=?, run_id=CASE WHEN ? THEN NULL ELSE run_id END WHERE id=?",
+            (error[:4000], clear_run_id, topic_id),
         )
 
 

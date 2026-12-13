@@ -329,6 +329,13 @@ bash launchd/uninstall.sh      # unload + remove them
 
 Logs land in `logs/`. On Linux, adapt the two `.plist` files to systemd timers.
 
+If review returns `EPISODE: HOLD` or flags overlap with recent narration, `earworm run`
+and `earworm run --lesson` leave that topic failed and try one replacement within the
+same run budget. Lesson slots prefer queued worked examples. Otherwise queue order
+applies, with replacement discovery only when the queue is empty. If initial lesson
+screening finds no new example, the slot takes the next queued topic and still has
+its replacement available. Manual `--id` and `--all` runs skip replacement.
+
 Both jobs enter through `uv run --locked` rather than the generated
 `.venv/bin/earworm` shebang. This matters on Homebrew-managed Macs: removing an old
 Python formula otherwise leaves the shebang pointing at a nonexistent interpreter.

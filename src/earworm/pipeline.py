@@ -26,6 +26,10 @@ from . import dedup, llm, recent
 from .frontmatter import parse as _parse_frontmatter
 
 
+class EditorialRejection(ValueError):
+    """A definite editorial stop, eligible for one production slot replacement."""
+
+
 class StageError(RuntimeError):
     def __init__(self, stage: str, cause: BaseException) -> None:
         super().__init__(f"stage {stage!r} failed: {type(cause).__name__}: {cause}")
@@ -412,9 +416,13 @@ def require_episode_approval(ctx: RunContext) -> None:
         return
     if decision == "EPISODE: HOLD":
         reason = "Evidence review put this episode on HOLD; see review.md before retrying."
-    else:
-        reason = ("Review must begin with exactly EPISODE: PROCEED or EPISODE: HOLD; refusing to write or stage. "
-                  "If review.decision.json records an unclear answer, delete it to ask again.")
+        plain = re.sub(r"[*_`]", "", text)
+        if (len(_REVIEW_MARKER.findall(plain)) != 1
+                or re.search(r"(?i)\b(?:episode|verdict|decision|my assessment|correction)\s*[:：—–-]\s*proceed\b", plain)):
+            raise StageError("review", ValueError(reason))
+        raise StageError("review", EditorialRejection(reason))
+    reason = ("Review must begin with exactly EPISODE: PROCEED or EPISODE: HOLD; refusing to write or stage. "
+              "If review.decision.json records an unclear answer, delete it to ask again.")
     raise StageError("review", ValueError(reason))
 
 
@@ -465,7 +473,7 @@ def screen_editorial_commission(ctx: RunContext, cfg: PipelineConfig, cli_model:
         receipt["matches"] = matches.get(1, [])
         receipt["result"] = "overlap" if matches else "new"
         if matches:
-            raise ValueError("Editorial commission may repeat recent narration; inspect commission-screen.json before retrying.")
+            raise EditorialRejection("Editorial commission may repeat recent narration; inspect commission-screen.json before retrying.")
     except Exception as exc:
         receipt["reason"] = f"{type(exc).__name__}: {exc}"
         raise StageError("review", exc) from exc
